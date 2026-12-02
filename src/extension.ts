@@ -8,12 +8,12 @@ import * as vscode from "vscode";
 import * as path from "path";
 import { initializeLocale, t } from "./i18n";
 import { PreviewManager } from "./preview";
-import { HistoryManager } from "./history";
+import { FormattedFile, HistoryManager } from "./history";
 import { ReconfigureWebview } from "./reconfigure";
 import { ResultTreeViewManager, FormatResult } from "./resultTreeView";
-import { GitignoreRule, globToRegExp, parseGitignoreContent } from "./globUtils";
+import { createGitignoreMatcher, GitignoreSource } from "./globUtils";
 import { DEFAULT_RECOMMENDED_FORMATTERS, RecommendedFormatter } from "./constants";
-import { DocumentFormatter } from "./documentFormatter";
+import { DocumentFormatter, SaveHooks } from "./documentFormatter";
 import { hasLanguageFormatter } from "./formatterPriority";
 const documentFormatter = new DocumentFormatter(vscode);
 interface FormatConfig {
@@ -59,7 +59,7 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(statusBarItem);
     previewManager = new PreviewManager(context);
     context.subscriptions.push({ dispose: () => previewManager.dispose() });
-    historyManager = new HistoryManager(context);
+    historyManager = new HistoryManager(context, vscode, t);
     reconfigureWebview = new ReconfigureWebview(context);
     resultTreeViewManager = new ResultTreeViewManager(context);
     const handleFormatCommand = async (uri: vscode.Uri | undefined, reconfigure: boolean) => {
@@ -73,11 +73,17 @@ export function activate(context: vscode.ExtensionContext) {
         }
         await formatDirectory(uri, reconfigure);
     };
-    context.subscriptions.push(vscode.commands.registerCommand("formatdir.formatWithDefault", uri => handleFormatCommand(uri, false)), vscode.commands.registerCommand("formatdir.formatFileWithDefault", uri => handleFormatCommand(uri, false)), vscode.commands.registerCommand("formatdir.formatWithConfig", uri => handleFormatCommand(uri, true)), vscode.commands.registerCommand("formatdir.undo", () => {
+    context.subscriptions.push(vscode.commands.registerCommand("formatdir.formatWithDefault", uri => handleFormatCommand(uri, false)), vscode.commands.registerCommand("formatdir.formatFileWithDefault", uri => handleFormatCommand(uri, false)), vscode.commands.registerCommand("formatdir.formatWithConfig", uri => handleFormatCommand(uri, true)), vscode.commands.registerCommand("formatdir.undo", async () => {
         if (formatInProgress) {
-            return vscode.window.showWarningMessage(t("formatDirectory.alreadyRunning"));
+            void vscode.window.showWarningMessage(t("formatDirectory.alreadyRunning"));
+            return;
         }
-        return historyManager.undo();
+        formatInProgress = true;
+        try {
+            await historyManager.undo();
+        } finally {
+            formatInProgress = false;
+        }
     }), vscode.commands.registerCommand("formatdir.configurePriority", () => configurePriority()), vscode.commands.registerCommand("formatdir.installFormatters", () => installRecommendedFormatters()));
 
     // Listen for configuration changes to update locale
@@ -207,11 +213,14 @@ async function executeFormat(files: vscode.Uri[], config: FormatConfig, progress
         vscode.window.showErrorMessage(t("formatDirectory.backupFailed", backupResult.failed.length));
         return;
     }
-    const formattedFiles: vscode.Uri[] = [];
+    const formattedFiles: FormattedFile[] = [];
     try {
-        await formatFiles(files, config, progress, token, file => {
-            formattedFiles.push(file);
-        });
+        await formatFiles(files, config, file => ({
+            verifyInput: text => historyManager.matchesBackup(backupResult.backups.get(file.toString()), file, text),
+            recordOutput: async text => {
+                formattedFiles.push(await historyManager.captureFormattedFile(file, text));
+            }
+        }), progress, token);
     } finally {
         await historyManager.retain(backupResult.id, formattedFiles);
     }
@@ -260,35 +269,6 @@ async function getFormatConfig(reconfigure: boolean): Promise<FormatConfig | nul
 }
 
 /**
- * Parse .gitignore file and convert patterns to glob exclude patterns
- */
-async function parseGitignore(workspaceRoot: vscode.Uri): Promise<{
-    patterns: string[];
-    negationPatterns: string[];
-    rules: GitignoreRule[];
-}> {
-    const gitignoreUri = vscode.Uri.joinPath(workspaceRoot, ".gitignore");
-    const empty = {
-        patterns: [] as string[],
-        negationPatterns: [] as string[],
-        rules: [] as GitignoreRule[]
-    };
-    try {
-        const content = await vscode.workspace.fs.readFile(gitignoreUri);
-        const text = Buffer.from(content).toString("utf-8");
-        const result = parseGitignoreContent(text, "");
-        if (result.negationPatterns.length > 0) {
-            log("debug", `Found ${result.negationPatterns.length} negation patterns in .gitignore`);
-        }
-        log("info", `Parsed ${result.patterns.length} patterns from .gitignore`);
-        return result;
-    } catch {
-        log("debug", "No .gitignore found or unable to read it");
-        return empty;
-    }
-}
-
-/**
  * Filter files by max size, preserving original order.
  * Shared by both gitignore and non-gitignore paths.
  */
@@ -333,28 +313,12 @@ async function collectFiles(uri: vscode.Uri, config: FormatConfig, token?: vscod
     if (config.respectGitignore) {
         const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
         if (workspaceFolder) {
-            // Only rules from the target workspace may affect the selected directory.
-            const gitignoreResults = [await parseGitignore(workspaceFolder.uri)];
-            const nestedGitignoreResults = await findNestedGitignores(workspaceFolder, token);
-            const gitignoreRules = [...gitignoreResults, ...nestedGitignoreResults].flatMap(result => result.rules);
-            // Find configured candidates first, then evaluate .gitignore paths relative
-            // to the workspace root. RelativePattern exclusions are relative to the
-            // selected directory and cannot correctly represent root-anchored rules.
+            const matcher = createGitignoreMatcher(await readGitignores(workspaceFolder, token));
             const excludeGlob = config.excludePatterns.length > 0 ? `{${config.excludePatterns.join(",")}}` : undefined;
             const candidates = await vscode.workspace.findFiles(includePattern, excludeGlob, undefined, token);
-            const matchers = gitignoreRules.map(rule => ({
-                negated: rule.negated,
-                matcher: globToRegExp(rule.pattern)
-            }));
             const files = candidates.filter(file => {
-                const relative = path.relative(workspaceFolder.uri.fsPath, file.fsPath).replace(/\\/g, "/");
-                let ignored = false;
-                for (const rule of matchers) {
-                    if (rule.matcher.test(relative)) {
-                        ignored = !rule.negated;
-                    }
-                }
-                return !ignored;
+                const relative = path.posix.relative(workspaceFolder.uri.path, file.path);
+                return !matcher.ignores(relative);
             });
 
             // 4. File size filtering
@@ -368,70 +332,32 @@ async function collectFiles(uri: vscode.Uri, config: FormatConfig, token?: vscod
     return filterFilesBySize(files, config.maxFileSize, token);
 }
 
-/**
- * Find nested .gitignore files in subdirectories and parse them.
- * Returns patterns relative to their respective workspace root.
- */
-async function findNestedGitignores(workspaceFolder: vscode.WorkspaceFolder, token?: vscode.CancellationToken): Promise<{
-    patterns: string[];
-    negationPatterns: string[];
-    rules: GitignoreRule[];
-}[]> {
-    const results: {
-        patterns: string[];
-        negationPatterns: string[];
-        rules: GitignoreRule[];
-    }[] = [];
+async function readGitignores(workspaceFolder: vscode.WorkspaceFolder, token?: vscode.CancellationToken): Promise<GitignoreSource[]> {
+    const root = vscode.Uri.joinPath(workspaceFolder.uri, ".gitignore");
+    let nested: vscode.Uri[] = [];
     try {
-        // Find all .gitignore files under the workspace root
-        const gitignoreFiles = await vscode.workspace.findFiles(new vscode.RelativePattern(workspaceFolder.uri, "**/.gitignore"), undefined, undefined, token);
-        gitignoreFiles.sort((a, b) => a.fsPath.localeCompare(b.fsPath));
-        for (const gitignoreUri of gitignoreFiles) {
-            // Skip the root .gitignore (already handled by parseGitignore)
-            const rootGitignore = vscode.Uri.joinPath(workspaceFolder.uri, ".gitignore");
-            if (gitignoreUri.toString() === rootGitignore.toString()) {
-                continue;
-            }
-
-            // Compute the relative directory prefix for this nested .gitignore
-            const relativeDir = path.relative(workspaceFolder.uri.fsPath, path.dirname(gitignoreUri.fsPath)).replace(/\\/g, "/");
-            const result = await parseGitignoreAtPath(gitignoreUri, relativeDir);
-            if (result.patterns.length > 0 || result.negationPatterns.length > 0) {
-                results.push(result);
-            }
-        }
+        nested = await vscode.workspace.findFiles(new vscode.RelativePattern(workspaceFolder.uri, "**/.gitignore"), null, undefined, token);
     } catch {
         log("debug", `Failed to scan nested .gitignore files in ${workspaceFolder.name}`);
     }
-    return results;
-}
-
-/**
- * Parse a .gitignore file at a specific path, prefixing all patterns with the given relative directory.
- */
-async function parseGitignoreAtPath(gitignoreUri: vscode.Uri, relativeDir: string): Promise<{
-    patterns: string[];
-    negationPatterns: string[];
-    rules: GitignoreRule[];
-}> {
-    const empty = {
-        patterns: [] as string[],
-        negationPatterns: [] as string[],
-        rules: [] as GitignoreRule[]
-    };
-    try {
-        const content = await vscode.workspace.fs.readFile(gitignoreUri);
-        const text = Buffer.from(content).toString("utf-8");
-        const dirPrefix = relativeDir.replace(/\\/g, "/") + "/";
-        const result = parseGitignoreContent(text, dirPrefix);
-        if (result.patterns.length > 0 || result.negationPatterns.length > 0) {
-            log("debug", `Parsed ${result.patterns.length} patterns from nested .gitignore at ${relativeDir}`);
+    const sources: GitignoreSource[] = [];
+    for (const uri of [root, ...nested.filter(file => file.path !== root.path)]) {
+        if (token?.isCancellationRequested) {
+            break;
         }
-        return result;
-    } catch {
-        log("debug", `Failed to read nested .gitignore at ${gitignoreUri.fsPath}`);
-        return empty;
+        try {
+            const stat = await vscode.workspace.fs.stat(uri);
+            if (stat.type !== vscode.FileType.File) {
+                continue; // Git does not follow symlinks when reading .gitignore.
+            }
+            const content = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf-8");
+            const directory = path.posix.relative(workspaceFolder.uri.path, path.posix.dirname(uri.path));
+            sources.push({ directory, content });
+        } catch {
+            log("debug", `No readable .gitignore at ${uri.fsPath}`);
+        }
     }
+    return sources;
 }
 async function processInBatches<T, R>(items: T[], concurrencyLimit: number, processor: (item: T) => Promise<R>, token?: vscode.CancellationToken): Promise<R[]> {
     const results: R[] = [];
@@ -445,10 +371,10 @@ async function processInBatches<T, R>(items: T[], concurrencyLimit: number, proc
     }
     return results;
 }
-async function formatFiles(files: vscode.Uri[], config: FormatConfig, externalProgress?: vscode.Progress<{
+async function formatFiles(files: vscode.Uri[], config: FormatConfig, hooksFor: (file: vscode.Uri) => SaveHooks, externalProgress?: vscode.Progress<{
     message?: string;
     increment?: number;
-}>, externalToken?: vscode.CancellationToken, onFormatted?: (file: vscode.Uri) => void): Promise<void> {
+}>, externalToken?: vscode.CancellationToken): Promise<void> {
     let successCount = 0;
     let skippedCount = 0;
     let noFormatterCount = 0;
@@ -525,7 +451,7 @@ async function formatFiles(files: vscode.Uri[], config: FormatConfig, externalPr
                 return;
             }
             const batch = files.slice(i, i + config.concurrencyLimit);
-            const results = await Promise.all(batch.map(file => formatFile(file, config, token)));
+            const results = await Promise.all(batch.map(file => formatFile(file, token, hooksFor(file))));
             for (let j = 0; j < batch.length; j++) {
                 const file = batch[j];
                 const fileName = path.basename(file.fsPath);
@@ -538,7 +464,6 @@ async function formatFiles(files: vscode.Uri[], config: FormatConfig, externalPr
                 statusBarItem.text = `$(sync~spin) ${t("formatDirectory.formattingFile", String(i + j + 1), String(files.length))}`;
                 if (results[j] === "formatted") {
                     successCount++;
-                    onFormatted?.(file);
                     formatResults.push({
                         uri: file,
                         status: "success"
@@ -587,12 +512,11 @@ async function formatFiles(files: vscode.Uri[], config: FormatConfig, externalPr
             });
         } else {
             // Respect concurrencyLimit even without progress UI to avoid OOM
-            const results = await processInBatches(files, config.concurrencyLimit, file => formatFile(file, config, externalToken), externalToken);
+            const results = await processInBatches(files, config.concurrencyLimit, file => formatFile(file, externalToken, hooksFor(file)), externalToken);
             results.forEach((result, index) => {
                 const file = files[index];
                 if (result === "formatted") {
                     successCount++;
-                    onFormatted?.(file);
                     formatResults.push({
                         uri: file,
                         status: "success"
@@ -654,29 +578,32 @@ async function formatFiles(files: vscode.Uri[], config: FormatConfig, externalPr
     if (formatResults.length > 0) {
         resultTreeViewManager.showResults(formatResults);
     }
-    statusBarItem.text = `$(check) ${t("formatDirectory.complete", "")}`;
-    hideStatusBarAfterDelay();
-    let message = t("formatDirectory.complete", successCount + skippedCount);
-    if (noFormatterCount > 0) {
-        message += " " + t("formatDirectory.noFormatterSuffix", noFormatterCount);
+    let summary = failCount > 0
+        ? t("formatDirectory.completeFailed", successCount, failCount)
+        : t("formatDirectory.complete", successCount);
+    const totalSkipped = skippedCount + noFormatterCount;
+    if (totalSkipped > 0) {
+        summary += " · " + t("formatDirectory.resultTreeSkipped", totalSkipped);
     }
-    message += ` (${elapsedSec}s)`;
-    log("info", message);
+    if (noFormatterCount > 0) {
+        summary += " " + t("formatDirectory.noFormatterSuffix", noFormatterCount);
+    }
+    statusBarItem.text = `$(check) ${summary}`;
+    hideStatusBarAfterDelay();
+    const message = `${summary} (${elapsedSec}s)`;
+    log(failCount > 0 ? "warning" : "info", message);
     if (failCount > 0) {
-        message = t("formatDirectory.completeFailed", successCount + skippedCount, failCount);
-        if (noFormatterCount > 0) {
-            message += " " + t("formatDirectory.noFormatterSuffix", noFormatterCount);
-        }
-        message += ` (${elapsedSec}s)`;
-        log("warning", message);
-        const showDetails = await vscode.window.showWarningMessage(t("formatDirectory.failedCount", failCount), t("formatDirectory.viewDetails"));
-        if (showDetails) {
-            outputChannel.appendLine(t("formatDirectory.failedFiles"));
-            failedFiles.forEach(file => outputChannel.appendLine(`  - ${file}`));
-            outputChannel.show();
-        }
+        // A notification can stay open indefinitely; do not hold the batch lock for it.
+        const details = t("formatDirectory.viewDetails");
+        void Promise.resolve(vscode.window.showWarningMessage(message, details)).then(selection => {
+            if (selection === details) {
+                outputChannel.appendLine(t("formatDirectory.failedFiles"));
+                failedFiles.forEach(file => outputChannel.appendLine(`  - ${file}`));
+                outputChannel.show();
+            }
+        }).catch(error => log("debug", `Could not show formatting details: ${error}`));
     } else {
-        vscode.window.showInformationMessage(message);
+        void vscode.window.showInformationMessage(message);
     }
     if (config.openOutputAfterFormat) {
         outputChannel.show();
@@ -684,7 +611,7 @@ async function formatFiles(files: vscode.Uri[], config: FormatConfig, externalPr
 }
 
 // Return states: 'formatted', 'skipped' (already fine), 'no_formatter', 'failed'
-async function formatFile(uri: vscode.Uri, _config: FormatConfig, token?: vscode.CancellationToken): Promise<string> {
+async function formatFile(uri: vscode.Uri, token: vscode.CancellationToken | undefined, hooks: SaveHooks): Promise<string> {
     try {
         if (token?.isCancellationRequested) {
             return "cancelled";
@@ -697,7 +624,7 @@ async function formatFile(uri: vscode.Uri, _config: FormatConfig, token?: vscode
             log("info", `Skipping ${path.basename(uri.fsPath)}: file has unsaved changes`);
             return "skipped: file has unsaved changes";
         }
-        return await documentFormatter.format(document, token);
+        return await documentFormatter.format(document, token, hooks);
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
         log("error", `Failed to format ${uri.fsPath}: ${message}`);

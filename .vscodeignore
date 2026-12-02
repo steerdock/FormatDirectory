@@ -8,7 +8,6 @@ test/**
 out/test/**
 out/src/**
 **/*.map
-node_modules/**
 *.vsix
 install.txt
 eslint.config.mjs

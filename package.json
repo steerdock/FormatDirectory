@@ -2,7 +2,7 @@
     "name": "format-directory",
     "displayName": "%displayName%",
     "description": "%description%",
-    "version": "1.2.4",
+    "version": "1.2.5",
     "publisher": "FormatDirectory",
     "engines": {
         "vscode": "^1.85.0"
@@ -303,6 +303,9 @@
         "pretest": "npm run compile && npm run lint",
         "lint": "eslint src --config eslint.config.mjs",
         "test": "tsc -p ./test/tsconfig.json && mocha \"out/test/**/*.test.js\""
+    },
+    "dependencies": {
+        "ignore": "^7.0.6"
     },
     "devDependencies": {
         "@types/mocha": "^10.0.9",

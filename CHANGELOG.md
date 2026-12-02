@@ -5,6 +5,14 @@ All notable changes to the "Format Directory" extension will be documented in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### v1.2.5
+- **Bug Fix**: Undo no longer overwrites unsaved edits, later on-disk changes, or files whose formatted contents cannot be verified. Deleted files are not recreated. Backups for skipped files are kept, and retrying undo only revisits files whose restore failed.
+- **Reliability**: Formatting skips files that no longer match their backups or whose encoding cannot be verified. Formatting and undo cannot run at the same time.
+- **Bug Fix**: Root and nested `.gitignore` rules now follow Git's matching behavior more closely, including directory-only rules, character classes, and negations under ignored directories.
+- **Improvement**: The formatting summary reports formatted, skipped, and failed files separately. Leaving the failure notification open no longer blocks another operation.
+- **Documentation**: Updated the undo guidance and corrected repository links in the extension metadata and contributing guide.
+- **Test**: Added regression coverage for backup verification, undo conflicts and retries, and `.gitignore` matching.
+
 ### v1.2.4
 - **Bug Fix**: Batch formatting now closes clean temporary tabs after each file, preventing hundreds or thousands of editor tabs from accumulating while preserving existing tabs.
 - **Reliability**: Temporary tabs with unsaved changes remain open, cleanup failures do not invalidate successful formatting, and switching editors during formatting does not force focus back.

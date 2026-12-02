@@ -1,131 +1,52 @@
-export interface GitignoreRule {
-    pattern: string;
-    negated: boolean;
+import ignore = require("ignore");
+
+export interface GitignoreSource {
+    /** Directory containing the .gitignore, relative to the workspace root. */
+    directory: string;
+    content: string;
 }
 
-/**
- * Escape a glob-like pattern for use in RegExp.
- * Handles dot, question, star, and other regex metacharacters.
- */
-export function globToRegExp(pattern: string): RegExp {
-    let source = "";
-    for (let i = 0; i < pattern.length; i++) {
-        const char = pattern[i];
-        if (char === "*" && pattern[i + 1] === "*") {
-            if (pattern[i + 2] === "/") {
-                source += "(?:.*/)?";
-                i += 2;
-            } else {
-                source += ".*";
-                i++;
-            }
-        } else if (char === "*") {
-            source += "[^/]*";
-        } else if (char === "?") {
-            source += "[^/]";
-        } else {
-            source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-        }
-    }
-    return new RegExp(`^${source}$`);
-}
-
-// Parse .gitignore text content into glob exclude patterns and negation patterns.
-//
-// The dirPrefix is the directory prefix to apply to each pattern (empty string for
-// the workspace root, or "subdir/" for a nested .gitignore). An empty dirPrefix
-// preserves the original root-level behavior where non-anchored patterns match
-// anywhere via a leading "**/" prefix.
-//
-// Returns separate patterns (to exclude) and negationPatterns (to re-include).
-export function parseGitignoreContent(text: string, dirPrefix: string = ""): {
-    patterns: string[];
-    negationPatterns: string[];
-    rules: GitignoreRule[];
-} {
-    const patterns: string[] = [];
-    const negationPatterns: string[] = [];
-    const rules: GitignoreRule[] = [];
-    const lines = text.split(/\r?\n/);
-    for (const line of lines) {
-        const trimmed = line.trim();
-
-        // Skip empty lines and comments
-        if (!trimmed || trimmed.startsWith("#")) {
-            continue;
-        }
-        // A backslash escapes the following character in gitignore. Keep the
-        // escaped character literal for the glob matcher.
-        const unescaped = trimmed.replace(/\\([#! ])/g, "$1");
-
-        // Handle negation patterns separately - add them at the end
-        // so they can re-include files previously excluded
-        if (unescaped.startsWith("!") && !trimmed.startsWith("\\!")) {
-            const negated = unescaped.slice(1).trim();
-            if (negated) {
-                let negGlob = negated;
-                if (negGlob.endsWith("/")) {
-                    negGlob = negGlob.slice(0, -1);
-                }
-                if (negGlob.startsWith("/")) {
-                    negGlob = dirPrefix + negGlob.slice(1);
-                } else {
-                    negGlob = dirPrefix + "**/" + negGlob;
-                }
-                negationPatterns.push(negGlob);
-                rules.push({
-                    pattern: negGlob,
-                    negated: true
-                });
-            }
-            continue;
-        }
-
-        // Convert .gitignore pattern to glob pattern
-        let globPattern = unescaped;
-
-        // Remove trailing slashes
-        if (globPattern.endsWith("/")) {
-            globPattern = globPattern.slice(0, -1);
-        }
-
-        // Detect wildcard on the original pattern (before the '**/' prefix is
-        // added), otherwise a bare directory name would be misclassified as a
-        // wildcard and miss its '/**' contents entry.
-        const hasWildcard = globPattern.includes("*");
-
-        // Handle patterns starting with /
-        if (globPattern.startsWith("/")) {
-            globPattern = dirPrefix + globPattern.slice(1);
-        } else {
-            // If pattern doesn't start with /, it can match anywhere
-            globPattern = dirPrefix + "**/" + globPattern;
-        }
-
-        // Handle directory patterns (without wildcard)
-        if (!hasWildcard) {
-            // Add both the path itself and everything inside
-            patterns.push(globPattern);
-            patterns.push(globPattern + "/**");
-            rules.push({
-                pattern: globPattern,
-                negated: false
-            });
-            rules.push({
-                pattern: globPattern + "/**",
-                negated: false
-            });
-        } else {
-            patterns.push(globPattern);
-            rules.push({
-                pattern: globPattern,
-                negated: false
-            });
-        }
-    }
-    return {
-        patterns,
-        negationPatterns,
-        rules
+function normalizeGitignore(content: string): string {
+    // node-ignore does not recognize POSIX digit/letter classes or a class
+    // containing only a closing bracket. Normalize the exact equivalents.
+    const asciiClasses: Record<string, string> = {
+        alnum: "A-Za-z0-9", alpha: "A-Za-z", digit: "0-9", lower: "a-z",
+        upper: "A-Z", xdigit: "A-Fa-f0-9"
     };
+    return content.replace(/^\uFEFF/, "").replace(/\\.|\[\[:(alnum|alpha|digit|lower|upper|xdigit):\]\]|\[\]\]/g,
+        (match, name: string | undefined) => name ? `[${asciiClasses[name]}]` : match === "[]]" ? "\\]" : match);
+}
+
+export function createGitignoreMatcher(sources: readonly GitignoreSource[]): ignore.Ignore {
+    const matcher = ignore({ ignorecase: false });
+    // Parents must precede children. Rules from unrelated directories do not overlap.
+    const depth = (directory: string) => directory ? directory.split("/").length : 0;
+    const ordered = [...sources].sort((a, b) => depth(a.directory) - depth(b.directory));
+    for (const { directory, content: rawContent } of ordered) {
+        const content = normalizeGitignore(rawContent);
+        if (!directory) {
+            matcher.add(content);
+            continue;
+        }
+        // Scope each nested rule to its own directory without treating a directory
+        // name as glob syntax. Feed all rules into one matcher so a child can't be
+        // re-included while any ancestor directory remains ignored.
+        const prefix = directory.replace(/[\\*?\[]/g, "\\$&");
+        for (const line of content.split(/\r?\n/)) {
+            if (!line.trim() || line.startsWith("#")) {
+                continue;
+            }
+            const negation = line.startsWith("!") ? "!" : "";
+            const pattern = line.slice(negation.length);
+            if (!pattern.trim() || pattern === "/") {
+                continue;
+            }
+            const hasPath = pattern.replace(/\/ *$/, "").includes("/");
+            // Bare **/ matches descendant directories, never the containing
+            // directory itself. A prefixed /<dir>/**/ would also match <dir>/.
+            const scoped = /^\*\*\/ *$/.test(pattern) ? "**/*/" : hasPath ? pattern.replace(/^\//, "") : `**/${pattern}`;
+            matcher.add(`${negation}/${prefix}/${scoped}`);
+        }
+    }
+    return matcher;
 }

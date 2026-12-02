@@ -1,18 +1,23 @@
 import type * as vscode from "vscode";
 
+export interface SaveHooks {
+    verifyInput(text: string): Promise<boolean>;
+    recordOutput(text: string): Promise<void>;
+}
+
 /** Editor formatting commands target the active editor, so the entire operation must be serialized. */
 export class DocumentFormatter {
     private pending: Promise<unknown> = Promise.resolve();
 
     constructor(private readonly api: typeof vscode) { }
 
-    public format(document: vscode.TextDocument, token?: vscode.CancellationToken): Promise<string> {
-        const operation = this.pending.then(() => this.formatActiveDocument(document, token));
+    public format(document: vscode.TextDocument, token?: vscode.CancellationToken, hooks?: SaveHooks): Promise<string> {
+        const operation = this.pending.then(() => this.formatActiveDocument(document, token, hooks));
         this.pending = operation.catch(() => undefined);
         return operation;
     }
 
-    private async formatActiveDocument(document: vscode.TextDocument, token?: vscode.CancellationToken): Promise<string> {
+    private async formatActiveDocument(document: vscode.TextDocument, token?: vscode.CancellationToken, hooks?: SaveHooks): Promise<string> {
         if (token?.isCancellationRequested) {
             return "cancelled";
         }
@@ -34,22 +39,34 @@ export class DocumentFormatter {
             if (document.isDirty) {
                 return "skipped: file has unsaved changes";
             }
+            const before = document.getText();
+            const version = document.version;
+            if (hooks && !await hooks.verifyInput(before)) {
+                return "skipped: file no longer matches its backup or its encoding could not be verified";
+            }
+            if (token?.isCancellationRequested) {
+                return "cancelled";
+            }
+            if (document.version !== version || document.isDirty) {
+                return "skipped: file changed after backup";
+            }
             if (this.api.window.activeTextEditor !== editor || editor.document !== document) {
                 return "failed: target editor is no longer active";
             }
-            const before = document.getText();
             // Unlike executeFormatDocumentProvider, this uses VS Code's default formatter
             // selector and the editor's resolved options (language overrides and indentation detection).
             await this.api.commands.executeCommand("editor.action.formatDocument");
             if (this.api.window.activeTextEditor !== editor) {
                 return "failed: editor changed during formatting; changes were not saved";
             }
-            if (document.getText() === before) {
+            const output = document.getText();
+            if (output === before) {
                 return "skipped: no formatting changes applied";
             }
             if (!await document.save()) {
                 return "failed: file could not be saved";
             }
+            await hooks?.recordOutput(output);
             return "formatted";
         } finally {
             const restorePreviousEditor = this.api.window.activeTextEditor === editor;

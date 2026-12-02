@@ -4,10 +4,12 @@ that formats entire directories or individual files using your configured VS Cod
 
 ## Changelog
 
-### v1.2.4
-- **Bug Fix**: Batch formatting now closes clean temporary tabs after each file, preventing hundreds or thousands of editor tabs from accumulating while preserving existing tabs.
-- **Reliability**: Temporary tabs with unsaved changes remain open, cleanup failures do not invalidate successful formatting, and switching editors during formatting does not force focus back.
-- **Test**: Added 7 regression tests covering temporary-tab cleanup, a 1,000-file batch, existing-tab preservation, cancellation, formatter errors, failed saves, and focus handling; all 31 tests, compilation, and lint pass.
+### v1.2.5
+- **Bug Fix**: Undo no longer overwrites unsaved edits, later on-disk changes, or files whose formatted contents cannot be verified. Deleted files are not recreated. Backups for skipped files are kept, and retrying undo only revisits files whose restore failed.
+- **Reliability**: Formatting skips files that no longer match their backups or whose encoding cannot be verified. Formatting and undo cannot run at the same time.
+- **Bug Fix**: Root and nested `.gitignore` rules now follow Git's matching behavior more closely, including directory-only rules, character classes, and negations under ignored directories.
+- **Improvement**: The formatting summary reports formatted, skipped, and failed files separately. Leaving the failure notification open no longer blocks another operation.
+- **Documentation**: Updated the undo guidance and corrected repository links in the extension metadata and contributing guide.
 
 See [CHANGELOG.md](./CHANGELOG.md) for detailed release notes.
 
@@ -210,7 +212,7 @@ This extension uses your VS Code settings. Set the default formatter for a langu
 You can also use the **"Format Directory: Configure Formatter Priority"** command to quickly jump to these settings.
 
 ### Can I undo a formatting operation?
-Yes! Use the command **"Format Directory: Undo Last Format"** from the Command Palette (`Ctrl+Shift+P`) to revert the changes.
+Yes. Use **Format Directory: Undo Last Format** from the Command Palette (`Ctrl+Shift+P`). Undo restores a file only if it has no unsaved edits and its on-disk contents still match the formatting result. Modified, deleted, or unverifiable files are set aside without overwriting them; their backups are retained. If a write fails, retrying undo attempts only the files that failed, not the files that were already restored.
 
 ### How do I install formatters for my project?
 Use the command **"Format Directory: Install Recommended Formatters"** from the Command Palette (`Ctrl+Shift+P`). This will show a list of popular formatters (Prettier, ESLint, Black, etc.) that you can select and install with one click.

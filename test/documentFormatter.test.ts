@@ -74,6 +74,38 @@ function fixture() {
 }
 
 describe('DocumentFormatter', () => {
+    it('skips a stale input before invoking the formatter', async () => {
+        const f = fixture();
+        const doc = f.document('a');
+        assert.match(await f.formatter.format(doc, undefined, {
+            verifyInput: async input => {
+                assert.strictEqual(input, 'unformatted');
+                return false;
+            },
+            recordOutput: async () => { assert.fail('must not record unsaved output'); }
+        }), /^skipped:/);
+        assert.deepStrictEqual(f.state.commands, []);
+        assert.deepStrictEqual(f.state.saved, []);
+    });
+
+    it('records the formatter output, not text that appears while saving', async () => {
+        const f = fixture();
+        const doc = f.document('a');
+        const save = doc.save.bind(doc);
+        doc.save = async () => {
+            await save();
+            Object.assign(doc, { text: 'later edit' });
+            return true;
+        };
+        const captured: string[] = [];
+        assert.strictEqual(await f.formatter.format(doc, undefined, {
+            verifyInput: async () => true,
+            recordOutput: async output => { captured.push(output); }
+        }), 'formatted');
+        assert.deepStrictEqual(captured, ['default for a']);
+        assert.strictEqual(doc.getText(), 'later edit');
+    });
+
     it('uses editor default formatter selection instead of the first registered provider', async () => {
         const f = fixture();
         const doc = f.document('a');
